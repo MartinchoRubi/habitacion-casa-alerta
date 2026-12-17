@@ -1,3 +1,3 @@
-﻿window.PUBLIC_BASE = "https://puny-pillows-write.loca.lt";
+﻿window.PUBLIC_BASE = "https://big-badgers-pump.loca.lt";
 window.NTFY_TOPIC = "casa-alerta-corebi-78421";
 window.ALERT_EMAIL = "";
