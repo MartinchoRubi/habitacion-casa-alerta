@@ -1,0 +1,4 @@
+node_modules/
+watchdog.log
+lt-err.txt
+*.log

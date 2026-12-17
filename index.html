@@ -3,7 +3,6 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<meta name="theme-color" content="#0b0d10" />
 <title>Alerta habitación</title>
 <style>
   * { box-sizing: border-box; }
@@ -18,29 +17,27 @@
   .alert { background: #5a1010; color: #ffb4b4; animation: pulse 1s infinite; }
   @keyframes pulse { 50% { opacity: .55; } }
   main { flex: 1; display: grid; place-items: center; padding: 12px; }
-  .stage { position: relative; width: min(100%, 960px); }
-  video, canvas.overlay { width: 100%; max-height: calc(100vh - 220px); background: #000; border-radius: 12px; object-fit: contain; }
+  .panel { width: min(100%, 780px); display: grid; gap: 10px; }
+  .stage { position: relative; width: 100%; background: #000; border-radius: 12px; overflow: hidden; min-height: 220px; }
+  video, img#view, canvas.overlay { width: 100%; max-height: calc(100vh - 230px); object-fit: contain; display: block; }
   canvas.overlay { position: absolute; inset: 0; pointer-events: none; }
-  .panel { width: min(100%, 720px); display: grid; gap: 10px; }
+  .paused-banner {
+    display: none; position: absolute; inset: 0; place-items: center; background: rgba(0,0,0,.55);
+    font-size: 28px; font-weight: 800;
+  }
+  .paused-banner.on { display: grid; }
   button, a.btn {
     appearance: none; border: 0; border-radius: 10px; padding: 14px 16px; font-size: 15px; font-weight: 700;
-    background: #2f6fed; color: white; cursor: pointer; text-align: center; text-decoration: none;
+    background: #2f6fed; color: #fff; cursor: pointer; text-align: center; text-decoration: none;
   }
   button.secondary { background: #243041; }
   button.danger { background: #b33a3a; }
-  button:disabled { opacity: .5; cursor: default; }
   .hint { color: #9aa7b8; font-size: 13px; line-height: 1.4; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; }
   .row > * { flex: 1; min-width: 120px; }
   #linkBox { word-break: break-all; background: #12171f; border: 1px solid #2a3340; border-radius: 10px; padding: 12px; font-size: 13px; }
-  .paused-banner {
-    display: none; position: absolute; inset: 0; place-items: center; background: rgba(0,0,0,.55);
-    border-radius: 12px; font-size: 28px; font-weight: 800; letter-spacing: .04em;
-  }
-  .paused-banner.on { display: grid; }
 </style>
 <script src="./config.js"></script>
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 </head>
@@ -52,31 +49,53 @@
 <main id="app"></main>
 <script>
 const params = new URLSearchParams(location.search);
-const FIXED_ROOM = window.FIXED_ROOM || "habitacion-casa-alerta";
-const room = params.get("room") || (params.get("ver") === "1" ? FIXED_ROOM : null);
+const mode = params.get("mode") || (params.get("broadcast") === "1" ? "broadcast" : (params.get("room") || params.get("ver") === "1" ? "view" : "home"));
 const statusEl = document.getElementById("status");
 const app = document.getElementById("app");
-const ICE = {
-  iceServers: [
-    { urls: "stun:stun.l.google.com:19302" },
-    { urls: "stun:stun1.l.google.com:19302" }
-  ]
-};
+let RELAY_BASE = location.origin;
 
 const state = {
   paused: false,
   alarming: false,
   lastNotify: 0,
   model: null,
-  conns: new Set(),
-  sirenCtx: null,
+  ws: null,
   sirenNodes: [],
-  detectTimer: null
+  sirenCtx: null,
+  detectTimer: null,
+  publishTimer: null
 };
+
+async function resolveRelayBase() {
+  // Si ya estamos en el relay (localhost o loca.lt), usamos este host.
+  if (/loca\.lt$|127\.0\.0\.1|localhost/i.test(location.hostname)) {
+    RELAY_BASE = location.origin;
+    return RELAY_BASE;
+  }
+  try {
+    const r = await fetch("./tunnel.json?ts=" + Date.now(), { cache: "no-store" });
+    const j = await r.json();
+    if (j && j.base) RELAY_BASE = String(j.base).replace(/\/$/, "");
+  } catch (_) {
+    if (window.PUBLIC_BASE) RELAY_BASE = String(window.PUBLIC_BASE).replace(/\/$/, "");
+  }
+  return RELAY_BASE;
+}
 
 function setStatus(text, kind) {
   statusEl.textContent = text;
   statusEl.className = "badge" + (kind ? " " + kind : "");
+}
+
+function fixedLink() {
+  // Link irrompible público (GitHub Pages) — el túnel se actualiza detrás.
+  return "https://martinchorubi.github.io/habitacion-casa-alerta/?mode=view";
+}
+
+function wsUrl(role) {
+  const u = new URL(RELAY_BASE);
+  const proto = u.protocol === "https:" ? "wss:" : "ws:";
+  return proto + "//" + u.host + "/ws?role=" + role;
 }
 
 function copyText(text) {
@@ -88,18 +107,6 @@ function copyText(text) {
     document.execCommand("copy");
     ta.remove();
   });
-}
-
-function viewerUrl() {
-  const base = (window.PUBLIC_BASE || location.origin).replace(/\/$/, "");
-  return base + "/?room=" + encodeURIComponent(FIXED_ROOM);
-}
-
-function broadcast(msg) {
-  const raw = JSON.stringify(msg);
-  for (const c of state.conns) {
-    if (c.open) c.send(raw);
-  }
 }
 
 function startSiren() {
@@ -117,12 +124,9 @@ function startSiren() {
   osc2.type = "square";
   osc1.frequency.value = 780;
   osc2.frequency.value = 980;
-  gain.gain.value = 0.18;
-  osc1.connect(gain);
-  osc2.connect(gain);
-  gain.connect(ctx.destination);
-  osc1.start();
-  osc2.start();
+  gain.gain.value = 0.2;
+  osc1.connect(gain); osc2.connect(gain); gain.connect(ctx.destination);
+  osc1.start(); osc2.start();
   const sweep = setInterval(() => {
     if (!state.alarming) return;
     const t = ctx.currentTime;
@@ -152,11 +156,7 @@ async function notifyHuman() {
     try {
       await fetch("https://ntfy.sh/" + encodeURIComponent(topic), {
         method: "POST",
-        headers: {
-          Title: "Persona en la habitacion",
-          Priority: "urgent",
-          Tags: "warning,skull"
-        },
+        headers: { Title: "Persona en la habitacion", Priority: "urgent", Tags: "warning,rotating_light" },
         body: "Deteccion humana " + new Date().toLocaleString()
       });
     } catch (_) {}
@@ -177,6 +177,10 @@ async function notifyHuman() {
   }
 }
 
+function sendJson(obj) {
+  if (state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify(obj));
+}
+
 function setPaused(paused, fromRemote) {
   state.paused = !!paused;
   const banner = document.getElementById("pausedBanner");
@@ -187,30 +191,43 @@ function setPaused(paused, fromRemote) {
     stopSiren();
     setStatus("PAUSADO", "warn");
   } else {
-    setStatus("EN VIVO", "ok");
+    setStatus(mode === "broadcast" ? "EN VIVO" : "Viendo", "ok");
   }
-  if (!fromRemote) broadcast({ type: "pause", paused: state.paused });
+  if (!fromRemote) sendJson({ type: "pause", paused: state.paused });
 }
 
-function wireDataConn(conn) {
-  state.conns.add(conn);
-  conn.on("data", (raw) => {
-    let msg = raw;
-    try { if (typeof raw === "string") msg = JSON.parse(raw); } catch (_) { return; }
-    if (!msg || !msg.type) return;
-    if (msg.type === "pause") setPaused(!!msg.paused, true);
-    if (msg.type === "alarm") {
-      if (msg.on) startSiren(); else stopSiren();
-      setStatus(msg.on ? "HUMANO DETECTADO" : "EN VIVO", msg.on ? "alert" : "ok");
-    }
-    if (msg.type === "ping") conn.send(JSON.stringify({ type: "pong" }));
-  });
-  conn.on("close", () => state.conns.delete(conn));
+function connectWs(role, onBinary) {
+  const open = () => {
+    const ws = new WebSocket(wsUrl(role));
+    state.ws = ws;
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => setStatus(role === "pub" ? "EN VIVO" : "Conectado", "ok");
+    ws.onclose = () => {
+      setStatus("Reconectando…", "warn");
+      setTimeout(open, 1500);
+    };
+    ws.onerror = () => { try { ws.close(); } catch (_) {} };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data !== "string") {
+        if (onBinary) onBinary(ev.data);
+        return;
+      }
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === "hello" || msg.type === "pause") {
+        if (typeof msg.paused === "boolean") setPaused(msg.paused, true);
+      }
+      if (msg.type === "alert") {
+        startSiren();
+        setStatus("HUMANO DETECTADO", "alert");
+      }
+    };
+  };
+  open();
 }
 
 async function loadModel() {
   if (state.model) return state.model;
-  setStatus("Cargando detector…", "warn");
   await tf.ready();
   try { await tf.setBackend("webgl"); } catch (_) {}
   state.model = await cocoSsd.load({ base: "lite_mobilenet_v2" });
@@ -243,22 +260,40 @@ function startDetection(video, overlay) {
         ctx.lineWidth = 3;
         ctx.strokeRect(x, y, w, h);
         ctx.fillStyle = "#ff3b3b";
-        ctx.font = "16px system-ui";
-        ctx.fillText("HUMANO " + Math.round(p.score * 100) + "%", x, Math.max(16, y - 6));
+        ctx.fillText("HUMANO " + Math.round(p.score * 100) + "%", x, Math.max(14, y - 4));
       }
       if (person) {
         startSiren();
         setStatus("HUMANO DETECTADO", "alert");
-        broadcast({ type: "alarm", on: true });
+        sendJson({ type: "alert", at: Date.now() });
         notifyHuman();
       }
     } catch (_) {}
-    state.detectTimer = setTimeout(loop, 900);
+    state.detectTimer = setTimeout(loop, 1000);
   };
   loop();
 }
 
+function startPublish(video) {
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d", { alpha: false });
+  const tick = () => {
+    state.publishTimer = setTimeout(tick, 120);
+    if (state.paused || !state.ws || state.ws.readyState !== 1) return;
+    if (!video.videoWidth) return;
+    canvas.width = 640;
+    canvas.height = Math.round(640 * (video.videoHeight / video.videoWidth)) || 360;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob((blob) => {
+      if (!blob || !state.ws || state.ws.readyState !== 1 || state.paused) return;
+      blob.arrayBuffer().then((buf) => state.ws.send(buf)).catch(() => {});
+    }, "image/jpeg", 0.55);
+  };
+  tick();
+}
+
 async function startBroadcast() {
+  const link = fixedLink();
   app.innerHTML = `
     <div class="panel">
       <div class="stage">
@@ -266,148 +301,85 @@ async function startBroadcast() {
         <canvas id="overlay" class="overlay"></canvas>
         <div id="pausedBanner" class="paused-banner">PAUSADO</div>
       </div>
-      <div class="hint">Link fijo para WhatsApp (vos + esposa). Dejá esta pestaña abierta en la PC.</div>
-      <div id="linkBox"></div>
-      <div class="hint">Avisos push gratis: instalá la app <b>ntfy</b> y suscribite a <code>${window.NTFY_TOPIC || ""}</code></div>
+      <div class="hint">Link fijo (WhatsApp). Dejá esta pestaña abierta en la PC.</div>
+      <div id="linkBox">${link}</div>
+      <div class="hint">Push gratis: app <b>ntfy</b> → topic <code>${window.NTFY_TOPIC || ""}</code>. Si loca.lt pide clave, abrí en la PC https://loca.lt/mytunnelpassword</div>
       <div class="row">
         <button id="pauseBtn" class="secondary">Pausar</button>
-        <button id="stopAlarm" class="danger">Silenciar sirena</button>
-        <button id="copyBtn" class="secondary">Copiar enlace</button>
+        <button id="stopAlarm" class="danger">Silenciar</button>
+        <button id="copyBtn" class="secondary">Copiar link</button>
         <button id="waBtn">WhatsApp</button>
       </div>
     </div>`;
 
-  const video = document.getElementById("cam");
-  const overlay = document.getElementById("overlay");
-  const link = viewerUrl();
-  document.getElementById("linkBox").textContent = link;
-  document.getElementById("copyBtn").onclick = () => copyText(link).then(() => setStatus("Enlace copiado", "ok"));
-  document.getElementById("waBtn").onclick = () => {
-    window.open("https://wa.me/?text=" + encodeURIComponent("Camara / alerta habitacion: " + link), "_blank");
-  };
+  document.getElementById("copyBtn").onclick = () => copyText(link).then(() => setStatus("Link copiado", "ok"));
+  document.getElementById("waBtn").onclick = () => window.open("https://wa.me/?text=" + encodeURIComponent("Camara habitacion: " + link), "_blank");
   document.getElementById("pauseBtn").onclick = () => setPaused(!state.paused, false);
-  document.getElementById("stopAlarm").onclick = () => {
-    stopSiren();
-    broadcast({ type: "alarm", on: false });
-    if (!state.paused) setStatus("EN VIVO", "ok");
-  };
+  document.getElementById("stopAlarm").onclick = () => { stopSiren(); if (!state.paused) setStatus("EN VIVO", "ok"); };
 
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: "environment", width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 10, max: 12 } }
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 8, max: 10 } }
     });
   } catch (_) {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 10, max: 12 } }
-    });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 8, max: 10 } } });
   }
+  const video = document.getElementById("cam");
   video.srcObject = stream;
-
-  const peer = new Peer(FIXED_ROOM, { debug: 1, config: ICE });
-  peer.on("open", () => setStatus("EN VIVO — detector listo", "ok"));
-  peer.on("error", (err) => {
-    if (err.type === "unavailable-id") {
-      setStatus("Sala ocupada: cerrá otra pestaña de transmisión", "err");
-    } else {
-      setStatus("Error peer: " + err.type, "err");
-      setTimeout(() => location.reload(), 4000);
-    }
-  });
-  peer.on("disconnected", () => {
-    setStatus("Reconectando…", "warn");
-    peer.reconnect();
-  });
-  peer.on("call", (call) => {
-    call.answer(stream);
-    setStatus("Alguien está viendo", "ok");
-  });
-  peer.on("connection", (conn) => {
-    conn.on("open", () => {
-      wireDataConn(conn);
-      conn.send(JSON.stringify({ type: "pause", paused: state.paused }));
-    });
-  });
-
-  startDetection(video, overlay);
-
-  window.addEventListener("beforeunload", () => {
-    clearTimeout(state.detectTimer);
-    stopSiren();
-    stream.getTracks().forEach((t) => t.stop());
-    peer.destroy();
-  });
+  connectWs("pub");
+  startPublish(video);
+  startDetection(video, document.getElementById("overlay"));
 }
 
-async function startViewer(roomId) {
+function startViewer() {
   app.innerHTML = `
     <div class="panel">
       <div class="stage">
-        <video id="remote" autoplay playsinline></video>
+        <img id="view" alt="en vivo" />
         <div id="pausedBanner" class="paused-banner">PAUSADO</div>
       </div>
-      <div class="hint">Mismo link siempre. Pausá/reanudá desde acá o desde la PC.</div>
+      <div class="hint">Pausá/reanudá desde acá o desde la PC. Silenciá la sirena con el botón.</div>
       <div class="row">
         <button id="pauseBtn" class="secondary">Pausar</button>
-        <button id="stopAlarm" class="danger">Silenciar sirena</button>
+        <button id="stopAlarm" class="danger">Silenciar</button>
         <button id="retry" class="secondary">Reconectar</button>
       </div>
     </div>`;
 
-  const video = document.getElementById("remote");
+  const img = document.getElementById("view");
   document.getElementById("retry").onclick = () => location.reload();
   document.getElementById("pauseBtn").onclick = () => setPaused(!state.paused, false);
-  document.getElementById("stopAlarm").onclick = () => {
-    stopSiren();
-    broadcast({ type: "alarm", on: false });
-    if (!state.paused) setStatus("Viendo en vivo", "ok");
-  };
-  setStatus("Conectando…");
+  document.getElementById("stopAlarm").onclick = () => { stopSiren(); if (!state.paused) setStatus("Viendo", "ok"); };
 
-  const peer = new Peer({ debug: 1, config: ICE });
-  const connectAll = () => {
-    const canvas = document.createElement("canvas");
-    canvas.width = 2; canvas.height = 2;
-    const fake = canvas.captureStream(1);
-    const call = peer.call(roomId, fake);
-    if (call) {
-      call.on("stream", (remote) => {
-        video.srcObject = remote;
-        setStatus("Viendo en vivo", "ok");
-      });
-      call.on("close", () => {
-        setStatus("Se cortó — reconectando…", "warn");
-        setTimeout(() => location.reload(), 2500);
-      });
-    }
-    const conn = peer.connect(roomId, { reliable: true });
-    conn.on("open", () => wireDataConn(conn));
-    conn.on("error", () => setTimeout(() => location.reload(), 3000));
-  };
-  peer.on("open", connectAll);
-  peer.on("disconnected", () => peer.reconnect());
-  peer.on("error", (err) => {
-    setStatus("Error: " + err.type + " — reintento…", "err");
-    setTimeout(() => location.reload(), 3500);
+  let urlObj = null;
+  connectWs("view", (data) => {
+    if (state.paused) return;
+    const blob = new Blob([data], { type: "image/jpeg" });
+    const url = URL.createObjectURL(blob);
+    img.onload = () => { if (urlObj) URL.revokeObjectURL(urlObj); urlObj = url; };
+    img.src = url;
+    if (!state.alarming) setStatus("Viendo en vivo", "ok");
   });
 }
 
 function startHome() {
-  const link = viewerUrl();
+  const link = fixedLink();
   app.innerHTML = `
     <div class="panel">
-      <a class="btn" href="?broadcast=1">Transmitir (PC con cámara)</a>
-      <a class="btn secondary" href="?room=${encodeURIComponent(FIXED_ROOM)}">Ver / controlar (celular)</a>
+      <a class="btn" href="?mode=broadcast">Transmitir (PC cámara)</a>
+      <a class="btn secondary" href="?mode=view">Ver / controlar</a>
       <div id="linkBox">${link}</div>
-      <div class="hint">Un solo link fijo. Máximo 2 espectadores (vos y tu esposa).</div>
+      <div class="hint">Un solo link fijo para vos y tu esposa.</div>
     </div>`;
 }
 
-if (params.get("broadcast") === "1") startBroadcast();
-else if (room) startViewer(room);
-else startHome();
+resolveRelayBase().then(() => {
+  if (mode === "broadcast") startBroadcast();
+  else if (mode === "view") startViewer();
+  else startHome();
+});
 </script>
 </body>
 </html>
