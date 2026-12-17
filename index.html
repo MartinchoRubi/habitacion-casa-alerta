@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#0b0d10" />
+<title>Alerta habitación</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: #0b0d10; color: #f2f2f2; font-family: system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; min-height: 100%; }
+  header { padding: 12px 16px; border-bottom: 1px solid #222; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  h1 { font-size: 15px; margin: 0; font-weight: 700; }
+  .badge { font-size: 12px; padding: 4px 8px; border-radius: 999px; background: #1c2430; color: #9db0c7; }
+  .ok { background: #163528; color: #7dcea0; }
+  .err { background: #3a1616; color: #f0a0a0; }
+  .warn { background: #3a2a10; color: #f0c070; }
+  .alert { background: #5a1010; color: #ffb4b4; animation: pulse 1s infinite; }
+  @keyframes pulse { 50% { opacity: .55; } }
+  main { flex: 1; display: grid; place-items: center; padding: 12px; }
+  .stage { position: relative; width: min(100%, 960px); }
+  video, canvas.overlay { width: 100%; max-height: calc(100vh - 220px); background: #000; border-radius: 12px; object-fit: contain; }
+  canvas.overlay { position: absolute; inset: 0; pointer-events: none; }
+  .panel { width: min(100%, 720px); display: grid; gap: 10px; }
+  button, a.btn {
+    appearance: none; border: 0; border-radius: 10px; padding: 14px 16px; font-size: 15px; font-weight: 700;
+    background: #2f6fed; color: white; cursor: pointer; text-align: center; text-decoration: none;
+  }
+  button.secondary { background: #243041; }
+  button.danger { background: #b33a3a; }
+  button:disabled { opacity: .5; cursor: default; }
+  .hint { color: #9aa7b8; font-size: 13px; line-height: 1.4; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .row > * { flex: 1; min-width: 120px; }
+  #linkBox { word-break: break-all; background: #12171f; border: 1px solid #2a3340; border-radius: 10px; padding: 12px; font-size: 13px; }
+  .paused-banner {
+    display: none; position: absolute; inset: 0; place-items: center; background: rgba(0,0,0,.55);
+    border-radius: 12px; font-size: 28px; font-weight: 800; letter-spacing: .04em;
+  }
+  .paused-banner.on { display: grid; }
+</style>
+<script src="./config.js"></script>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+</head>
+<body>
+<header>
+  <h1>Alerta habitación</h1>
+  <span id="status" class="badge">Preparando…</span>
+</header>
+<main id="app"></main>
+<script>
+const params = new URLSearchParams(location.search);
+const FIXED_ROOM = window.FIXED_ROOM || "habitacion-casa-alerta";
+const room = params.get("room") || (params.get("ver") === "1" ? FIXED_ROOM : null);
+const statusEl = document.getElementById("status");
+const app = document.getElementById("app");
+const ICE = {
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" }
+  ]
+};
+
+const state = {
+  paused: false,
+  alarming: false,
+  lastNotify: 0,
+  model: null,
+  conns: new Set(),
+  sirenCtx: null,
+  sirenNodes: [],
+  detectTimer: null
+};
+
+function setStatus(text, kind) {
+  statusEl.textContent = text;
+  statusEl.className = "badge" + (kind ? " " + kind : "");
+}
+
+function copyText(text) {
+  return navigator.clipboard.writeText(text).catch(() => {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  });
+}
+
+function viewerUrl() {
+  const base = (window.PUBLIC_BASE || location.origin).replace(/\/$/, "");
+  return base + "/?room=" + encodeURIComponent(FIXED_ROOM);
+}
+
+function broadcast(msg) {
+  const raw = JSON.stringify(msg);
+  for (const c of state.conns) {
+    if (c.open) c.send(raw);
+  }
+}
+
+function startSiren() {
+  if (state.alarming) return;
+  state.alarming = true;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return;
+  const ctx = state.sirenCtx || new Ctx();
+  state.sirenCtx = ctx;
+  if (ctx.state === "suspended") ctx.resume();
+  const osc1 = ctx.createOscillator();
+  const osc2 = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc1.type = "sawtooth";
+  osc2.type = "square";
+  osc1.frequency.value = 780;
+  osc2.frequency.value = 980;
+  gain.gain.value = 0.18;
+  osc1.connect(gain);
+  osc2.connect(gain);
+  gain.connect(ctx.destination);
+  osc1.start();
+  osc2.start();
+  const sweep = setInterval(() => {
+    if (!state.alarming) return;
+    const t = ctx.currentTime;
+    osc1.frequency.setValueAtTime(700 + Math.random() * 500, t);
+    osc2.frequency.setValueAtTime(900 + Math.random() * 400, t);
+  }, 180);
+  state.sirenNodes = [osc1, osc2, gain, sweep];
+}
+
+function stopSiren() {
+  state.alarming = false;
+  const nodes = state.sirenNodes;
+  state.sirenNodes = [];
+  if (!nodes.length) return;
+  const [osc1, osc2, gain, sweep] = nodes;
+  clearInterval(sweep);
+  try { osc1.stop(); osc2.stop(); } catch (_) {}
+  try { osc1.disconnect(); osc2.disconnect(); gain.disconnect(); } catch (_) {}
+}
+
+async function notifyHuman() {
+  const now = Date.now();
+  if (now - state.lastNotify < 45000) return;
+  state.lastNotify = now;
+  const topic = window.NTFY_TOPIC;
+  if (topic) {
+    try {
+      await fetch("https://ntfy.sh/" + encodeURIComponent(topic), {
+        method: "POST",
+        headers: {
+          Title: "Persona en la habitacion",
+          Priority: "urgent",
+          Tags: "warning,skull"
+        },
+        body: "Deteccion humana " + new Date().toLocaleString()
+      });
+    } catch (_) {}
+  }
+  const email = (window.ALERT_EMAIL || "").trim();
+  if (email) {
+    try {
+      await fetch("https://formsubmit.co/ajax/" + encodeURIComponent(email), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          _subject: "Alerta: persona en la habitacion",
+          message: "Se detecto una persona " + new Date().toLocaleString(),
+          _captcha: "false"
+        })
+      });
+    } catch (_) {}
+  }
+}
+
+function setPaused(paused, fromRemote) {
+  state.paused = !!paused;
+  const banner = document.getElementById("pausedBanner");
+  if (banner) banner.classList.toggle("on", state.paused);
+  const pauseBtn = document.getElementById("pauseBtn");
+  if (pauseBtn) pauseBtn.textContent = state.paused ? "Reanudar" : "Pausar";
+  if (state.paused) {
+    stopSiren();
+    setStatus("PAUSADO", "warn");
+  } else {
+    setStatus("EN VIVO", "ok");
+  }
+  if (!fromRemote) broadcast({ type: "pause", paused: state.paused });
+}
+
+function wireDataConn(conn) {
+  state.conns.add(conn);
+  conn.on("data", (raw) => {
+    let msg = raw;
+    try { if (typeof raw === "string") msg = JSON.parse(raw); } catch (_) { return; }
+    if (!msg || !msg.type) return;
+    if (msg.type === "pause") setPaused(!!msg.paused, true);
+    if (msg.type === "alarm") {
+      if (msg.on) startSiren(); else stopSiren();
+      setStatus(msg.on ? "HUMANO DETECTADO" : "EN VIVO", msg.on ? "alert" : "ok");
+    }
+    if (msg.type === "ping") conn.send(JSON.stringify({ type: "pong" }));
+  });
+  conn.on("close", () => state.conns.delete(conn));
+}
+
+async function loadModel() {
+  if (state.model) return state.model;
+  setStatus("Cargando detector…", "warn");
+  await tf.ready();
+  try { await tf.setBackend("webgl"); } catch (_) {}
+  state.model = await cocoSsd.load({ base: "lite_mobilenet_v2" });
+  return state.model;
+}
+
+function startDetection(video, overlay) {
+  const ctx = overlay.getContext("2d");
+  const loop = async () => {
+    if (!video.srcObject || video.readyState < 2) {
+      state.detectTimer = setTimeout(loop, 800);
+      return;
+    }
+    overlay.width = video.videoWidth || 640;
+    overlay.height = video.videoHeight || 360;
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    if (state.paused) {
+      state.detectTimer = setTimeout(loop, 700);
+      return;
+    }
+    try {
+      const model = await loadModel();
+      const preds = await model.detect(video, 5, 0.55);
+      let person = false;
+      for (const p of preds) {
+        if (p.class !== "person") continue;
+        person = true;
+        const [x, y, w, h] = p.bbox;
+        ctx.strokeStyle = "#ff3b3b";
+        ctx.lineWidth = 3;
+        ctx.strokeRect(x, y, w, h);
+        ctx.fillStyle = "#ff3b3b";
+        ctx.font = "16px system-ui";
+        ctx.fillText("HUMANO " + Math.round(p.score * 100) + "%", x, Math.max(16, y - 6));
+      }
+      if (person) {
+        startSiren();
+        setStatus("HUMANO DETECTADO", "alert");
+        broadcast({ type: "alarm", on: true });
+        notifyHuman();
+      }
+    } catch (_) {}
+    state.detectTimer = setTimeout(loop, 900);
+  };
+  loop();
+}
+
+async function startBroadcast() {
+  app.innerHTML = `
+    <div class="panel">
+      <div class="stage">
+        <video id="cam" autoplay muted playsinline></video>
+        <canvas id="overlay" class="overlay"></canvas>
+        <div id="pausedBanner" class="paused-banner">PAUSADO</div>
+      </div>
+      <div class="hint">Link fijo para WhatsApp (vos + esposa). Dejá esta pestaña abierta en la PC.</div>
+      <div id="linkBox"></div>
+      <div class="hint">Avisos push gratis: instalá la app <b>ntfy</b> y suscribite a <code>${window.NTFY_TOPIC || ""}</code></div>
+      <div class="row">
+        <button id="pauseBtn" class="secondary">Pausar</button>
+        <button id="stopAlarm" class="danger">Silenciar sirena</button>
+        <button id="copyBtn" class="secondary">Copiar enlace</button>
+        <button id="waBtn">WhatsApp</button>
+      </div>
+    </div>`;
+
+  const video = document.getElementById("cam");
+  const overlay = document.getElementById("overlay");
+  const link = viewerUrl();
+  document.getElementById("linkBox").textContent = link;
+  document.getElementById("copyBtn").onclick = () => copyText(link).then(() => setStatus("Enlace copiado", "ok"));
+  document.getElementById("waBtn").onclick = () => {
+    window.open("https://wa.me/?text=" + encodeURIComponent("Camara / alerta habitacion: " + link), "_blank");
+  };
+  document.getElementById("pauseBtn").onclick = () => setPaused(!state.paused, false);
+  document.getElementById("stopAlarm").onclick = () => {
+    stopSiren();
+    broadcast({ type: "alarm", on: false });
+    if (!state.paused) setStatus("EN VIVO", "ok");
+  };
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: "environment", width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 10, max: 12 } }
+    });
+  } catch (_) {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 10, max: 12 } }
+    });
+  }
+  video.srcObject = stream;
+
+  const peer = new Peer(FIXED_ROOM, { debug: 1, config: ICE });
+  peer.on("open", () => setStatus("EN VIVO — detector listo", "ok"));
+  peer.on("error", (err) => {
+    if (err.type === "unavailable-id") {
+      setStatus("Sala ocupada: cerrá otra pestaña de transmisión", "err");
+    } else {
+      setStatus("Error peer: " + err.type, "err");
+      setTimeout(() => location.reload(), 4000);
+    }
+  });
+  peer.on("disconnected", () => {
+    setStatus("Reconectando…", "warn");
+    peer.reconnect();
+  });
+  peer.on("call", (call) => {
+    call.answer(stream);
+    setStatus("Alguien está viendo", "ok");
+  });
+  peer.on("connection", (conn) => {
+    conn.on("open", () => {
+      wireDataConn(conn);
+      conn.send(JSON.stringify({ type: "pause", paused: state.paused }));
+    });
+  });
+
+  startDetection(video, overlay);
+
+  window.addEventListener("beforeunload", () => {
+    clearTimeout(state.detectTimer);
+    stopSiren();
+    stream.getTracks().forEach((t) => t.stop());
+    peer.destroy();
+  });
+}
+
+async function startViewer(roomId) {
+  app.innerHTML = `
+    <div class="panel">
+      <div class="stage">
+        <video id="remote" autoplay playsinline></video>
+        <div id="pausedBanner" class="paused-banner">PAUSADO</div>
+      </div>
+      <div class="hint">Mismo link siempre. Pausá/reanudá desde acá o desde la PC.</div>
+      <div class="row">
+        <button id="pauseBtn" class="secondary">Pausar</button>
+        <button id="stopAlarm" class="danger">Silenciar sirena</button>
+        <button id="retry" class="secondary">Reconectar</button>
+      </div>
+    </div>`;
+
+  const video = document.getElementById("remote");
+  document.getElementById("retry").onclick = () => location.reload();
+  document.getElementById("pauseBtn").onclick = () => setPaused(!state.paused, false);
+  document.getElementById("stopAlarm").onclick = () => {
+    stopSiren();
+    broadcast({ type: "alarm", on: false });
+    if (!state.paused) setStatus("Viendo en vivo", "ok");
+  };
+  setStatus("Conectando…");
+
+  const peer = new Peer({ debug: 1, config: ICE });
+  const connectAll = () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 2; canvas.height = 2;
+    const fake = canvas.captureStream(1);
+    const call = peer.call(roomId, fake);
+    if (call) {
+      call.on("stream", (remote) => {
+        video.srcObject = remote;
+        setStatus("Viendo en vivo", "ok");
+      });
+      call.on("close", () => {
+        setStatus("Se cortó — reconectando…", "warn");
+        setTimeout(() => location.reload(), 2500);
+      });
+    }
+    const conn = peer.connect(roomId, { reliable: true });
+    conn.on("open", () => wireDataConn(conn));
+    conn.on("error", () => setTimeout(() => location.reload(), 3000));
+  };
+  peer.on("open", connectAll);
+  peer.on("disconnected", () => peer.reconnect());
+  peer.on("error", (err) => {
+    setStatus("Error: " + err.type + " — reintento…", "err");
+    setTimeout(() => location.reload(), 3500);
+  });
+}
+
+function startHome() {
+  const link = viewerUrl();
+  app.innerHTML = `
+    <div class="panel">
+      <a class="btn" href="?broadcast=1">Transmitir (PC con cámara)</a>
+      <a class="btn secondary" href="?room=${encodeURIComponent(FIXED_ROOM)}">Ver / controlar (celular)</a>
+      <div id="linkBox">${link}</div>
+      <div class="hint">Un solo link fijo. Máximo 2 espectadores (vos y tu esposa).</div>
+    </div>`;
+}
+
+if (params.get("broadcast") === "1") startBroadcast();
+else if (room) startViewer(room);
+else startHome();
+</script>
+</body>
+</html>
