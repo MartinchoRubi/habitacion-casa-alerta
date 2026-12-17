@@ -1,0 +1,23 @@
+2026-12-16 21:40:34 Watchdog iniciado
+2026-12-16 21:54:16 Tunel caido — recreando
+2026-12-16 21:54:30 Watchdog iniciado (relay node)
+2026-12-16 21:54:38 Tunel caido — recreando subdomain fijo
+2026-12-16 21:54:57 No se pudo recrear tunel
+2026-12-16 21:55:02 Tunel caido — recreando subdomain fijo
+2026-12-16 21:55:17 Tunel caido — recreando
+2026-12-16 21:55:18 Relay caido — reiniciando node server.js
+2026-12-16 21:55:20 No se puede sobrescribir la variable PID porque es de solo lectura o constante.
+2026-12-16 21:55:35 Relay caido — reiniciando node server.js
+2026-12-16 21:55:36 No se puede sobrescribir la variable PID porque es de solo lectura o constante.
+2026-12-16 21:55:51 Relay caido — reiniciando node server.js
+2026-12-16 21:55:51 Tunel OK: https://casa-alerta-corebi.loca.lt/?room=casa-alerta-vivo
+2026-12-16 21:55:51 No se puede sobrescribir la variable PID porque es de solo lectura o constante.
+2026-12-16 21:56:06 Relay caido — reiniciando node server.js
+2026-12-16 21:56:07 No se puede sobrescribir la variable PID porque es de solo lectura o constante.
+2026-12-16 21:56:11 Tunel caido — recreando
+2026-12-16 21:56:13 Tunel OK: https://casa-alerta-corebi.loca.lt/?room=casa-alerta-vivo
+2026-12-16 21:56:22 Relay caido — reiniciando node server.js
+2026-12-16 21:56:23 No se puede sobrescribir la variable PID porque es de solo lectura o constante.
+2026-12-16 21:56:33 Tunel caido — recreando
+2026-12-16 21:56:38 Relay caido — reiniciando node server.js
+2026-12-16 21:56:38 No se puede sobrescribir la variable PID porque es de solo lectura o constante.
