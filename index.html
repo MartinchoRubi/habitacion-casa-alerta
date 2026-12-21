@@ -54,21 +54,40 @@ const statusEl = document.getElementById("status");
 const app = document.getElementById("app");
 let RELAY_BASE = location.origin;
 
+const CFG = Object.assign({
+  ntfyTopic: "casa-alerta-corebi-vivo",
+  alertEmails: ["taveramartincho@gmail.com", "herediamariajose8@gmail.com"],
+  formSubmitId: "a94cef1a91836d6c3bcc86a051a39468",
+  alertWhatsApp: "543855053721",
+  graceMs: 300000,
+  cooldownMs: 45000
+}, window.APP_CONFIG || {});
+
 const state = {
   paused: false,
   alarming: false,
   lastNotify: 0,
+  activatedAt: Date.now(),
   model: null,
   ws: null,
   sirenNodes: [],
   sirenCtx: null,
   detectTimer: null,
-  publishTimer: null
+  publishTimer: null,
+  graceTimer: null
 };
+
+function inGrace() {
+  return Date.now() - state.activatedAt < (CFG.graceMs || 300000);
+}
+
+function graceLeftSec() {
+  return Math.max(0, Math.ceil(((CFG.graceMs || 300000) - (Date.now() - state.activatedAt)) / 1000));
+}
 
 async function resolveRelayBase() {
   // Si ya estamos en el relay (localhost o loca.lt), usamos este host.
-  if (/loca\.lt$|127\.0\.0\.1|localhost/i.test(location.hostname)) {
+  if (/loca\.lt$|trycloudflare\.com$|127\.0\.0\.1|localhost/i.test(location.hostname)) {
     RELAY_BASE = location.origin;
     return RELAY_BASE;
   }
@@ -148,31 +167,43 @@ function stopSiren() {
 }
 
 async function notifyHuman() {
+  if (inGrace()) return;
   const now = Date.now();
-  if (now - state.lastNotify < 45000) return;
+  if (now - state.lastNotify < (CFG.cooldownMs || 45000)) return;
   state.lastNotify = now;
-  const topic = window.NTFY_TOPIC;
-  if (topic) {
+  const body = "Deteccion humana en habitacion — " + new Date().toLocaleString();
+  const topic = CFG.ntfyTopic || window.NTFY_TOPIC || "casa-alerta-corebi-vivo";
+  const emails = (CFG.alertEmails && CFG.alertEmails.length)
+    ? CFG.alertEmails
+    : [window.ALERT_EMAIL].filter(Boolean);
+
+  // Push ntfy (siempre)
+  try {
+    await fetch("https://ntfy.sh/" + encodeURIComponent(topic), {
+      method: "POST",
+      headers: { Title: "Persona en la habitacion", Priority: "urgent", Tags: "warning,rotating_light" },
+      body
+    });
+  } catch (_) {}
+
+  // Email FormSubmit (hash del mail de activación)
+  if (CFG.formSubmitId) {
     try {
-      await fetch("https://ntfy.sh/" + encodeURIComponent(topic), {
+      await fetch("https://formsubmit.co/ajax/" + encodeURIComponent(CFG.formSubmitId), {
         method: "POST",
-        headers: { Title: "Persona en la habitacion", Priority: "urgent", Tags: "warning,rotating_light" },
-        body: "Deteccion humana " + new Date().toLocaleString()
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ _subject: "Alerta: persona en la habitacion", message: body, _captcha: "false" })
       });
     } catch (_) {}
   }
-  const email = (window.ALERT_EMAIL || "").trim();
-  if (email) {
+
+  // WhatsApp vía CallMeBot (gratis, requiere apikey en config.js)
+  if (CFG.callMeBotApiKey && CFG.alertWhatsApp) {
     try {
-      await fetch("https://formsubmit.co/ajax/" + encodeURIComponent(email), {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({
-          _subject: "Alerta: persona en la habitacion",
-          message: "Se detecto una persona " + new Date().toLocaleString(),
-          _captcha: "false"
-        })
-      });
+      const phone = String(CFG.alertWhatsApp).replace(/\D/g, "");
+      await fetch("https://api.callmebot.com/whatsapp.php?phone=" + encodeURIComponent(phone) +
+        "&text=" + encodeURIComponent(body) +
+        "&apikey=" + encodeURIComponent(CFG.callMeBotApiKey));
     } catch (_) {}
   }
 }
@@ -263,10 +294,14 @@ function startDetection(video, overlay) {
         ctx.fillText("HUMANO " + Math.round(p.score * 100) + "%", x, Math.max(14, y - 4));
       }
       if (person) {
-        startSiren();
-        setStatus("HUMANO DETECTADO", "alert");
-        sendJson({ type: "alert", at: Date.now() });
-        notifyHuman();
+        if (inGrace()) {
+          setStatus("Margen salida: " + graceLeftSec() + "s (sin alarma)", "warn");
+        } else {
+          startSiren();
+          setStatus("HUMANO DETECTADO", "alert");
+          sendJson({ type: "alert", at: Date.now() });
+          notifyHuman();
+        }
       }
     } catch (_) {}
     state.detectTimer = setTimeout(loop, 1000);
@@ -303,7 +338,7 @@ async function startBroadcast() {
       </div>
       <div class="hint">Link fijo (WhatsApp). Dejá esta pestaña abierta en la PC.</div>
       <div id="linkBox">${link}</div>
-      <div class="hint">Push gratis: app <b>ntfy</b> → topic <code>${window.NTFY_TOPIC || ""}</code>. Si loca.lt pide clave, abrí en la PC https://loca.lt/mytunnelpassword</div>
+      <div class="hint">Tras ACTIVAR hay <b>5 min</b> para salir (sin alarma). Avisos a ambos emails. Topic ntfy: <code>${CFG.ntfyTopic}</code>.</div>
       <div class="row">
         <button id="pauseBtn" class="secondary">Pausar</button>
         <button id="stopAlarm" class="danger">Silenciar</button>
@@ -328,6 +363,17 @@ async function startBroadcast() {
   }
   const video = document.getElementById("cam");
   video.srcObject = stream;
+  state.activatedAt = Date.now();
+  setStatus("Margen 5 min para salir…", "warn");
+  if (state.graceTimer) clearInterval(state.graceTimer);
+  state.graceTimer = setInterval(() => {
+    if (inGrace()) setStatus("Margen salida: " + graceLeftSec() + "s", "warn");
+    else {
+      clearInterval(state.graceTimer);
+      if (!state.paused && !state.alarming) setStatus("EN VIVO — detección activa", "ok");
+    }
+  }, 1000);
+
   connectWs("pub");
   startPublish(video);
   startDetection(video, document.getElementById("overlay"));

@@ -24,11 +24,6 @@ function Current-Base {
 function Set-Base([string]$base) {
   $obj = @{ base = $base; updated = (Get-Date).ToString("o") } | ConvertTo-Json -Compress
   Set-Content -Path $tunnelFile -Value $obj -Encoding UTF8
-  @"
-window.PUBLIC_BASE = "$base";
-window.NTFY_TOPIC = "casa-alerta-corebi-78421";
-window.ALERT_EMAIL = "";
-"@ | Set-Content -Encoding UTF8 ".\config.js"
   Set-Content -Path ".\LINK.txt" -Value $permanent -Encoding UTF8
 }
 
@@ -55,20 +50,47 @@ function Ensure-Tunnel {
   if (Probe $base) { return }
 
   Log "Tunel caido — creando uno nuevo"
-  Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "localtunnel" } | ForEach-Object {
-    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-  }
-
-  $out = Join-Path $PSScriptRoot "lt-out.txt"
-  Remove-Item $out -Force -ErrorAction SilentlyContinue
-  $p = Start-Process -FilePath "npx" -ArgumentList "--yes","localtunnel","--port","$port" -WorkingDirectory $PSScriptRoot -RedirectStandardOutput $out -WindowStyle Hidden -PassThru
 
   $url = $null
-  for ($i = 0; $i -lt 30 -and -not $url; $i++) {
-    Start-Sleep -Seconds 1
-    if (Test-Path $out) {
-      $txt = Get-Content $out -Raw -ErrorAction SilentlyContinue
-      if ($txt -match 'https://[a-z0-9-]+\.loca\.lt') { $url = $Matches[0] }
+
+  # 1) Cloudflare (más estable si loca.lt está caído)
+  $cf = "C:\Program Files (x86)\cloudflared\cloudflared.exe"
+  if (Test-Path $cf) {
+    Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "cloudflared" } | ForEach-Object {
+      Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    $cfLog = Join-Path $PSScriptRoot "cf-out.txt"
+    Remove-Item $cfLog -Force -ErrorAction SilentlyContinue
+    Start-Process -FilePath $cf -ArgumentList "tunnel","--url","http://127.0.0.1:$port","--protocol","http2" -WorkingDirectory $PSScriptRoot -RedirectStandardError $cfLog -WindowStyle Hidden | Out-Null
+    for ($i = 0; $i -lt 25 -and -not $url; $i++) {
+      Start-Sleep -Seconds 1
+      if (Test-Path $cfLog) {
+        $txt = Get-Content $cfLog -Raw -ErrorAction SilentlyContinue
+        if ($txt -match 'https://[a-z0-9.-]+\.trycloudflare\.com') { $url = $Matches[0] }
+      }
+    }
+  }
+
+  # 2) Fallback localtunnel
+  if (-not $url) {
+    Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "localtunnel" } | ForEach-Object {
+      Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    $out = Join-Path $PSScriptRoot "lt-out.txt"
+    Remove-Item $out -Force -ErrorAction SilentlyContinue
+    $err = Join-Path $PSScriptRoot "lt-err.txt"
+    Remove-Item $err -Force -ErrorAction SilentlyContinue
+    $npx = Join-Path $env:ProgramFiles "nodejs\npx.cmd"
+    if (-not (Test-Path $npx)) { $npx = "npx.cmd" }
+    Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$npx`" --yes localtunnel --port $port > `"$out`" 2> `"$err`"" -WorkingDirectory $PSScriptRoot -WindowStyle Hidden | Out-Null
+    for ($i = 0; $i -lt 25 -and -not $url; $i++) {
+      Start-Sleep -Seconds 1
+      foreach ($f in @($out, $err)) {
+        if (Test-Path $f) {
+          $txt = Get-Content $f -Raw -ErrorAction SilentlyContinue
+          if ($txt -match 'https://[a-z0-9-]+\.loca\.lt') { $url = $Matches[0] }
+        }
+      }
     }
   }
 
@@ -76,11 +98,10 @@ function Ensure-Tunnel {
     Set-Base $url
     Log "Nuevo tunel: $url"
     try {
-      Invoke-WebRequest -Uri "https://ntfy.sh/casa-alerta-corebi-78421" -Method POST -Body ("Camara online. Link fijo: $permanent (relay $url)") -UseBasicParsing -TimeoutSec 10 | Out-Null
+      Invoke-WebRequest -Uri "https://ntfy.sh/casa-alerta-corebi-vivo" -Method POST -Body ("Camara online. Link fijo: $permanent") -UseBasicParsing -TimeoutSec 10 | Out-Null
     } catch {}
-    # Actualiza GitHub Pages (link fijo) con el nuevo tunnel.json
     try {
-      git add tunnel.json config.js LINK.txt 2>$null
+      git add tunnel.json LINK.txt 2>$null
       git -c user.email="alerta@local" -c user.name="Alerta" commit -m "tunnel update" 2>$null
       git push 2>$null
       Log "tunnel.json publicado en GitHub Pages"
@@ -88,7 +109,7 @@ function Ensure-Tunnel {
       Log "No pude pushear tunnel.json (git)"
     }
   } else {
-    Log "No se obtuvo URL de localtunnel (pid=$($p.Id))"
+    Log "No se obtuvo URL de tunel"
   }
 }
 
