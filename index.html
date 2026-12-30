@@ -267,7 +267,7 @@ function setPaused(paused, fromRemote) {
     sendJson({ type: "pause", paused: state.paused });
     fetch(RELAY_BASE.replace(/\/$/, "") + "/api/pause", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "bypass-tunnel-reminder": "1" },
       body: JSON.stringify({ paused: state.paused })
     }).catch(() => {});
   }
@@ -524,7 +524,8 @@ function startViewer() {
       try {
         const res = await fetch(RELAY_BASE.replace(/\/$/, "") + "/frame.jpg?ts=" + Date.now(), {
           cache: "no-store",
-          signal: ctrl.signal
+          signal: ctrl.signal,
+          headers: { "bypass-tunnel-reminder": "1" }
         });
         clearTimeout(timer);
         if (res.ok) {
@@ -564,7 +565,10 @@ function startViewer() {
   setInterval(async () => {
     if (document.visibilityState === "hidden") return;
     try {
-      const r = await fetch(RELAY_BASE.replace(/\/$/, "") + "/status?ts=" + Date.now(), { cache: "no-store" });
+      const r = await fetch(RELAY_BASE.replace(/\/$/, "") + "/status?ts=" + Date.now(), {
+        cache: "no-store",
+        headers: { "bypass-tunnel-reminder": "1" }
+      });
       if (!r.ok) return;
       const st = await r.json();
       if (typeof st.paused === "boolean" && st.paused !== state.paused) {
