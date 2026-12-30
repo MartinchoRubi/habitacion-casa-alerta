@@ -265,9 +265,11 @@ function setPaused(paused, fromRemote) {
   }
   if (!fromRemote) {
     sendJson({ type: "pause", paused: state.paused });
+    const pauseHeaders = { "Content-Type": "application/json" };
+    if (/loca\.lt$/i.test(location.hostname)) pauseHeaders["bypass-tunnel-reminder"] = "1";
     fetch(RELAY_BASE.replace(/\/$/, "") + "/api/pause", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "bypass-tunnel-reminder": "1" },
+      headers: pauseHeaders,
       body: JSON.stringify({ paused: state.paused })
     }).catch(() => {});
   }
@@ -471,22 +473,29 @@ async function startBroadcast() {
 
 async function probeRelay() {
   await resolveRelayBase(true);
+  const base = RELAY_BASE.replace(/\/$/, "");
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 5000);
   try {
-    const r = await fetch(RELAY_BASE.replace(/\/$/, "") + "/health?ts=" + Date.now(), {
+    const r = await fetch(base + "/health?ts=" + Date.now(), {
       cache: "no-store",
-      signal: ctrl.signal,
-      headers: { "bypass-tunnel-reminder": "1" }
+      signal: ctrl.signal
     });
     clearTimeout(timer);
-    if (!r.ok) return null;
-    const st = await r.json();
-    return st && st.ok ? st : null;
+    const text = await r.text();
+    if (r.ok) {
+      try {
+        const st = JSON.parse(text);
+        if (st && st.ok) return st;
+      } catch (_) {}
+    }
+    if (r.status === 511 || /Tunnel website ahead|loca\.lt/i.test(text)) {
+      return { ok: true, interstitial: true };
+    }
   } catch (_) {
     clearTimeout(timer);
-    return null;
   }
+  return null;
 }
 
 function showOffPortal() {
@@ -514,6 +523,10 @@ function startViewer() {
     if (retry) retry.onclick = () => { clicked = true; setStatus("Buscando cámara…", "warn"); };
     while (!liveStarted) {
       const st = await probeRelay();
+      if (st && st.interstitial && /github\.io$/i.test(location.hostname)) {
+        location.replace(RELAY_BASE.replace(/\/$/, "") + "/?mode=view");
+        return;
+      }
       if (st) {
         liveStarted = true;
         startLiveViewer();
@@ -581,10 +594,11 @@ function startLiveViewer() {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 5000);
       try {
+        const frameHeaders = /loca\.lt$/i.test(location.hostname) ? { "bypass-tunnel-reminder": "1" } : {};
         const res = await fetch(RELAY_BASE.replace(/\/$/, "") + "/frame.jpg?ts=" + Date.now(), {
           cache: "no-store",
           signal: ctrl.signal,
-          headers: { "bypass-tunnel-reminder": "1" }
+          headers: frameHeaders
         });
         clearTimeout(timer);
         if (res.ok) {
@@ -626,9 +640,10 @@ function startLiveViewer() {
   setInterval(async () => {
     if (document.visibilityState === "hidden") return;
     try {
+      const statusHeaders = /loca\.lt$/i.test(location.hostname) ? { "bypass-tunnel-reminder": "1" } : {};
       const r = await fetch(RELAY_BASE.replace(/\/$/, "") + "/status?ts=" + Date.now(), {
         cache: "no-store",
-        headers: { "bypass-tunnel-reminder": "1" }
+        headers: statusHeaders
       });
       if (!r.ok) return;
       const st = await r.json();
