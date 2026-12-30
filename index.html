@@ -96,7 +96,7 @@ function formatMMSS(sec) {
 }
 
 function isDirectRelayHost() {
-  return /loca\.lt$|trycloudflare\.com$|127\.0\.0\.1|localhost|^192\.168\./i.test(location.hostname);
+  return /loca\.lt$|trycloudflare\.com$|lhr\.life$|localhost\.run$|127\.0\.0\.1|localhost|^192\.168\./i.test(location.hostname);
 }
 
 async function fetchTunnelBase(url) {
