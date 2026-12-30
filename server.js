@@ -32,7 +32,7 @@ const mjpegClients = new Set();
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type"
+  "Access-Control-Allow-Headers": "Content-Type, bypass-tunnel-reminder"
 };
 
 function broadcastJson(obj) {

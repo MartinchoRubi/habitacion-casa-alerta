@@ -469,7 +469,66 @@ async function startBroadcast() {
   startDetection(video, document.getElementById("overlay"));
 }
 
+async function probeRelay() {
+  await resolveRelayBase(true);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const r = await fetch(RELAY_BASE.replace(/\/$/, "") + "/health?ts=" + Date.now(), {
+      cache: "no-store",
+      signal: ctrl.signal,
+      headers: { "bypass-tunnel-reminder": "1" }
+    });
+    clearTimeout(timer);
+    if (!r.ok) return null;
+    const st = await r.json();
+    return st && st.ok ? st : null;
+  } catch (_) {
+    clearTimeout(timer);
+    return null;
+  }
+}
+
+function showOffPortal() {
+  setStatus("CÁMARA APAGADA", "warn");
+  app.innerHTML = `
+    <div class="panel">
+      <div class="stage">
+        <div class="paused-banner on">APAGADA</div>
+      </div>
+      <div class="hint">Este link solo sirve para ver. La cámara se enciende cuando vos lo decidís, en la PC, con el botón <b>ACTIVAR CAMARA</b> del escritorio. Ahí empieza el margen de 8 minutos.</div>
+      <div class="row">
+        <button id="retry" class="secondary">Ya la activé, ver ahora</button>
+      </div>
+    </div>`;
+}
+
 function startViewer() {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let liveStarted = false;
+
+  async function waitUntilOn() {
+    showOffPortal();
+    const retry = document.getElementById("retry");
+    let clicked = false;
+    if (retry) retry.onclick = () => { clicked = true; setStatus("Buscando cámara…", "warn"); };
+    while (!liveStarted) {
+      const st = await probeRelay();
+      if (st) {
+        liveStarted = true;
+        startLiveViewer();
+        return;
+      }
+      if (!clicked) setStatus("CÁMARA APAGADA", "warn");
+      clicked = false;
+      await sleep(2500);
+    }
+  }
+
+  waitUntilOn();
+}
+
+function startLiveViewer() {
   app.innerHTML = `
     <div class="panel">
       <div class="stage">
@@ -491,6 +550,7 @@ function startViewer() {
   let currentObjUrl = null;
   let consecutiveFails = 0;
   let wsCleanup = connectWs("view");
+  setStatus("Cámara conectando…", "warn");
 
   async function refreshTunnelIfNeeded() {
     const prev = RELAY_BASE;
@@ -507,7 +567,6 @@ function startViewer() {
     await refreshTunnelIfNeeded();
   };
 
-  // Loop secuencial por HTTP: jamás acumula peticiones ni hace doble descarga
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   async function frameLoop() {
     while (true) {
@@ -550,10 +609,13 @@ function startViewer() {
       } catch (_) {
         clearTimeout(timer);
         consecutiveFails++;
+        if (consecutiveFails >= 5) {
+          startViewer();
+          return;
+        }
         if (consecutiveFails >= 3) {
-          setStatus("Reenlazando túnel…", "warn");
+          setStatus("Buscando cámara…", "warn");
           await refreshTunnelIfNeeded();
-          consecutiveFails = 0;
         }
         await sleep(800);
       }
@@ -561,7 +623,6 @@ function startViewer() {
   }
   frameLoop();
 
-  // Sincronización de pausa y alertas por HTTP (respaldo si WS no pasa)
   setInterval(async () => {
     if (document.visibilityState === "hidden") return;
     try {
@@ -587,12 +648,12 @@ function startViewer() {
 
 function startHome() {
   const link = fixedLink();
+  setStatus("CÁMARA APAGADA", "warn");
   app.innerHTML = `
     <div class="panel">
-      <a class="btn" href="?mode=broadcast">Transmitir (PC cámara)</a>
-      <a class="btn secondary" href="?mode=view">Ver / controlar</a>
+      <a class="btn" href="?mode=view">Abrir portal para ver</a>
       <div id="linkBox">${link}</div>
-      <div class="hint">Un solo link fijo blindado para vos y tu esposa.</div>
+      <div class="hint">La cámara no se prende sola. En la PC usá el botón <b>ACTIVAR CAMARA</b> del escritorio cuando quieras encenderla.</div>
     </div>`;
 }
 
