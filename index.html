@@ -475,7 +475,7 @@ async function probeRelay() {
   await resolveRelayBase(true);
   const base = RELAY_BASE.replace(/\/$/, "");
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 5000);
+  const timer = setTimeout(() => ctrl.abort(), 15000);
   try {
     const r = await fetch(base + "/health?ts=" + Date.now(), {
       cache: "no-store",
@@ -513,6 +513,10 @@ function showOffPortal() {
 }
 
 function startViewer() {
+  if (isDirectRelayHost()) {
+    startLiveViewer();
+    return;
+  }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let liveStarted = false;
 
@@ -592,7 +596,7 @@ function startLiveViewer() {
         continue;
       }
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 5000);
+      const timer = setTimeout(() => ctrl.abort(), 12000);
       try {
         const frameHeaders = /loca\.lt$/i.test(location.hostname) ? { "bypass-tunnel-reminder": "1" } : {};
         const res = await fetch(RELAY_BASE.replace(/\/$/, "") + "/frame.jpg?ts=" + Date.now(), {
