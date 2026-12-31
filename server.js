@@ -5,6 +5,7 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const { spawn } = require("child_process");
 const { WebSocketServer } = require("ws");
 
 const PORT = Number(process.env.PORT || 8765);
@@ -25,9 +26,15 @@ let latestJpeg = null;
 let paused = false;
 let lastFrameAt = 0;
 let lastAlertAt = 0;
+let cameraOn = false;
+let alarmOn = false;
+let alarmAt = 0;
+let pubProc = null;
 const viewers = new Set();
 const pubs = new Set();
 const mjpegClients = new Set();
+const EDGE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+const EDGE_PROFILE = path.join(ROOT, "edge-cam-profile");
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -81,6 +88,57 @@ function isLive() {
   return !!(latestJpeg && Date.now() - lastFrameAt < 6000);
 }
 
+function statusPayload() {
+  return {
+    ok: true,
+    live: isLive(),
+    paused,
+    lastAlertAt,
+    viewers: viewers.size,
+    pubs: pubs.size,
+    ageMs: latestJpeg ? Date.now() - lastFrameAt : null,
+    cameraOn,
+    alarmOn,
+    alarmAt,
+    graceMs: 480000
+  };
+}
+
+function stopPublisher() {
+  cameraOn = false;
+  alarmOn = false;
+  alarmAt = 0;
+  paused = false;
+  latestJpeg = null;
+  lastFrameAt = 0;
+  if (pubProc && pubProc.pid) {
+    try { process.kill(pubProc.pid); } catch (_) {}
+  }
+  pubProc = null;
+  spawn("powershell.exe", [
+    "-NoProfile", "-Command",
+    "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'edge-cam-profile' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+  ], { windowsHide: true, stdio: "ignore" });
+}
+
+function startPublisher() {
+  if (pubProc && !pubProc.killed) {
+    cameraOn = true;
+    return;
+  }
+  cameraOn = true;
+  try { fs.mkdirSync(EDGE_PROFILE, { recursive: true }); } catch (_) {}
+  pubProc = spawn(EDGE, [
+    "--headless=new",
+    "--disable-gpu",
+    "--use-fake-ui-for-media-stream",
+    "--autoplay-policy=no-user-gesture-required",
+    "--user-data-dir=" + EDGE_PROFILE,
+    "http://127.0.0.1:" + PORT + "/?mode=broadcast"
+  ], { windowsHide: true, stdio: "ignore" });
+  pubProc.on("exit", () => { pubProc = null; });
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://127.0.0.1");
 
@@ -92,15 +150,40 @@ const server = http.createServer(async (req, res) => {
 
   if (url.pathname === "/health" || url.pathname === "/status") {
     res.writeHead(200, { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store" });
-    res.end(JSON.stringify({
-      ok: true,
-      live: isLive(),
-      paused,
-      lastAlertAt,
-      viewers: viewers.size,
-      pubs: pubs.size,
-      ageMs: latestJpeg ? Date.now() - lastFrameAt : null
-    }));
+    res.end(JSON.stringify(statusPayload()));
+    return;
+  }
+
+  if (url.pathname === "/api/camera" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    if (body.on === false) stopPublisher();
+    else startPublisher();
+    res.writeHead(200, { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(statusPayload()));
+    return;
+  }
+
+  if (url.pathname === "/api/alarm" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    if (body.on === false) {
+      alarmOn = false;
+      alarmAt = 0;
+    } else {
+      if (!cameraOn) startPublisher();
+      alarmOn = true;
+      alarmAt = Date.now();
+    }
+    broadcastJson({ type: "alarm", alarmOn, alarmAt });
+    res.writeHead(200, { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(statusPayload()));
+    return;
+  }
+
+  if (url.pathname === "/api/off" && req.method === "POST") {
+    stopPublisher();
+    broadcastJson({ type: "off" });
+    res.writeHead(200, { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(statusPayload()));
     return;
   }
 
@@ -189,7 +272,7 @@ wss.on("connection", (ws, req) => {
   ws.on("pong", () => { ws.isAlive = true; });
 
   try {
-    ws.send(JSON.stringify({ type: "hello", paused, live: isLive(), lastAlertAt }));
+    ws.send(JSON.stringify({ type: "hello", paused, live: isLive(), lastAlertAt, cameraOn, alarmOn, alarmAt }));
   } catch (_) {}
 
   ws.on("message", (data, isBinary) => {
